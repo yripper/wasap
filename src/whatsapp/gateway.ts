@@ -1,5 +1,6 @@
 import {
   Browsers,
+  fetchLatestWaWebVersion,
   makeCacheableSignalKeyStore,
   makeWASocket,
   toNumber,
@@ -21,8 +22,20 @@ import { closeReason, guardEvents, mapChats, mapContacts, mapGroups, mapHistoryS
 import type { SessionCrypto } from './session-crypto.js';
 import type { ConnectionState, MessageKeyRef, WaEvent, WhatsAppGateway } from './types.js';
 
+export type WaVersion = [number, number, number];
+
+/// Baileys bakes in the WhatsApp Web revision it was released with, and WhatsApp closes
+/// the socket with 405 once that revision is too old (seen on rc14, 2026-12-08). Fetching
+/// the live one keeps login and the daemon working between Baileys releases. Returns
+/// undefined on any failure so Baileys falls back to its bundled version.
+export async function resolveWaVersion(): Promise<WaVersion | undefined> {
+  const r = await fetchLatestWaWebVersion({ signal: AbortSignal.timeout(5_000) });
+  return r.isLatest ? r.version : undefined;
+}
+
 export interface SocketDeps {
   auth: AuthenticationState;
+  version?: WaVersion;
   logger: Logger;
   getMessageText: (chatId: string, waId: string) => string | null;
 }
@@ -36,6 +49,8 @@ export function createSocket(d: SocketDeps): WASocket {
   return makeWASocket({
     auth: { creds: d.auth.creds, keys: makeCacheableSignalKeyStore(d.auth.keys, baileysLogger) },
     logger: baileysLogger,
+    // Omitted (undefined) means Baileys' bundled version.
+    version: d.version,
     // Stay "offline" so the phone keeps getting notifications and senders don't see us online.
     markOnlineOnConnect: false,
     syncFullHistory: true,
@@ -77,7 +92,7 @@ export class BaileysGateway implements WhatsAppGateway {
     private readonly auth: Auth,
   ) {
     this.controller = new ReconnectController({
-      connect: async () => this.connect(),
+      connect: () => this.connect(),
       // Unref: a pending retry must not keep a shutting-down process alive.
       sleep: (ms: number) => sleep(ms, undefined, { ref: false }),
       delay: (attempt: number) => nextDelayMs(attempt),
@@ -103,7 +118,7 @@ export class BaileysGateway implements WhatsAppGateway {
     }
     if (!auth.state.creds.me) throw new AppError('AUTH_REQUIRED', NOT_LINKED);
     const gw = new BaileysGateway(o, auth);
-    gw.connect();
+    await gw.connect();
     return gw;
   }
 
@@ -202,9 +217,12 @@ export class BaileysGateway implements WhatsAppGateway {
     for (const e of events) this.emit(e);
   }
 
-  private connect(): void {
+  private async connect(): Promise<void> {
     if (this.stopped) return;
-    const sock = createSocket({ auth: this.auth.state, logger: this.o.logger, getMessageText: this.o.getMessageText });
+    const version = await resolveWaVersion();
+    // stop() may have run while the version was being fetched.
+    if (this.stopped) return;
+    const sock = createSocket({ auth: this.auth.state, version, logger: this.o.logger, getMessageText: this.o.getMessageText });
     this.sock = sock;
     const logError = (obj: { err: string }, msg: string): void => this.o.logger.error(obj, msg);
     // Three independently guarded steps: a failed creds write or a mapper bug must
