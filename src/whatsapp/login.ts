@@ -6,7 +6,7 @@ import qrcode from 'qrcode-terminal';
 import { AppError, describeError } from '../domain/errors.js';
 import { useEncryptedAuthState } from './auth-state.js';
 import { closeReason } from './events.js';
-import { createSocket } from './gateway.js';
+import { createSocket, resolveWaVersion } from './gateway.js';
 import type { SessionCrypto } from './session-crypto.js';
 
 export interface LoginOptions {
@@ -35,9 +35,10 @@ export async function runLogin(o: LoginOptions): Promise<{ meJid: string }> {
   }
 }
 
-function attempt(auth: Auth, print: (s: string) => void): Promise<Attempt> {
+async function attempt(auth: Auth, print: (s: string) => void): Promise<Attempt> {
+  const version = await resolveWaVersion();
   // Silent: the terminal is showing a QR code, and Baileys' own logs are noise there.
-  const sock = createSocket({ auth: auth.state, logger: pino({ level: 'silent' }), getMessageText: () => null });
+  const sock = createSocket({ auth: auth.state, version, logger: pino({ level: 'silent' }), getMessageText: () => null });
   let saving: Promise<void> = Promise.resolve();
   sock.ev.on('creds.update', () => {
     saving = saving.then(() => auth.saveCreds());
@@ -165,7 +166,8 @@ export async function runLogout(o: LogoutOptions): Promise<LogoutResult> {
   }
   if (!auth.state.creds.me) return 'not_linked';
   // Creds updates during this short connection are not saved: the files are wiped right after.
-  const sock = createSocket({ auth: auth.state, logger: pino({ level: 'silent' }), getMessageText: () => null });
+  const version = await resolveWaVersion();
+  const sock = createSocket({ auth: auth.state, version, logger: pino({ level: 'silent' }), getMessageText: () => null });
   let remote = false;
   try {
     await waitForOpen(sock, o.timeoutMs ?? 30_000);
